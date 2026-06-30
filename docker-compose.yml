@@ -1,0 +1,150 @@
+# docker-compose.yml — Stack local para LLM Zoomcamp 2026 (Ollama + GPU NVIDIA)
+#
+# Los servicios usan PERFILES (profiles) y se apilan. Ollama y la descarga del
+# modelo NO tienen perfil: se levantan siempre con cualquier "up".
+#
+#   Módulo 1 (Agentic RAG):     docker compose up -d
+#   Módulo 2 (Vector Search):   docker compose --profile vectordb up -d
+#   Módulo 3 (Orchestration):   docker compose --profile vectordb --profile orchestration up -d
+#   Módulo 5 (Monitoring):      docker compose --profile vectordb --profile monitoring up -d
+#   Apagar:                     docker compose down          (añade -v para borrar datos/volúmenes)
+#
+# Requisito en el host: driver NVIDIA + nvidia-container-toolkit configurado en Docker.
+
+services:
+  # ---- Siempre activo: el LLM (todos los módulos lo usan) ----
+  ollama:
+    image: ollama/ollama
+    container_name: ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    environment:
+      - OLLAMA_KEEP_ALIVE=-1
+      - OLLAMA_CONTEXT_LENGTH=8192
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # Descarga el modelo la primera vez y sale. Es idempotente (re-ejecutar = no-op).
+  ollama-pull:
+    image: ollama/ollama
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    # Para añadir embeddings locales: "ollama pull qwen2.5:7b && ollama pull nomic-embed-text"
+    command: ["ollama pull qwen2.5:7b"]
+    restart: "no"
+
+  # ---- Módulo 2+: Postgres con la extensión pgvector ----
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: pgvector
+    profiles: ["vectordb"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: llm_zoomcamp
+    ports:
+      - "5432:5432"   # si ya tienes Postgres local en 5432, cambia el lado izquierdo (p.ej. "5433:5432")
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ---- Módulo 3: Kestra (orquestación) ----
+  # NOTA: la config de Kestra cambia entre versiones. Cuando llegues al módulo 3,
+  # si el curso trae su propio compose de Kestra, prefiere ese. Esto es un esqueleto.
+  kestra-postgres:
+    image: postgres:16
+    container_name: kestra-postgres
+    profiles: ["orchestration"]
+    environment:
+      POSTGRES_DB: kestra
+      POSTGRES_USER: kestra
+      POSTGRES_PASSWORD: kestra
+    volumes:
+      - kestra-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kestra -d kestra"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  kestra:
+    image: kestra/kestra:latest
+    container_name: kestra
+    profiles: ["orchestration"]
+    command: server standalone
+    ports:
+      - "8080:8080"
+    volumes:
+      - kestra-data:/app/storage
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/kestra-wd:/tmp/kestra-wd
+    environment:
+      KESTRA_CONFIGURATION: |
+        datasources:
+          postgres:
+            url: jdbc:postgresql://kestra-postgres:5432/kestra
+            driverClassName: org.postgresql.Driver
+            username: kestra
+            password: kestra
+        kestra:
+          repository:
+            type: postgres
+          queue:
+            type: postgres
+          storage:
+            type: local
+            local:
+              basePath: "/app/storage"
+          tasks:
+            tmpDir:
+              path: /tmp/kestra-wd/tmp
+    depends_on:
+      kestra-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ---- Módulo 5: Grafana (dashboards / monitoring) ----
+  # En cohortes anteriores el monitoring usa Grafana leyendo del Postgres del curso.
+  # Verifica contra el material del módulo 5 cuando llegues.
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    profiles: ["monitoring"]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+    restart: unless-stopped
+
+volumes:
+  ollama:
+  pgdata:
+  kestra-pgdata:
+  kestra-data:
+  grafana-data:
